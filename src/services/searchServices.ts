@@ -5,8 +5,11 @@ import { HadithType } from "@/src/types/types";
 import { searchCache } from "./searchCache";
 
 /**
- * PostgreSQL Full-Text Search Services
- * Optimized for Supabase with GIN indexes and in-memory caching
+ * PostgreSQL substring search services.
+ *
+ * The database migration enables pg_trgm indexes on the hadith text columns.
+ * This keeps the existing ILIKE substring semantics while allowing PostgreSQL
+ * to use GIN trigram indexes instead of scanning every hadith row.
  */
 
 export type SearchResult = {
@@ -25,94 +28,108 @@ export type SearchResult = {
   };
 };
 
+type HadithWithChapter = {
+  id: string;
+  numero: number;
+  matn_fr: string;
+  matn_ar: string;
+  matn_en: string;
+  chapter_id: string;
+  chapter_name_fr: string;
+  chapter_name_ar: string | null;
+  chapter_name_en: string | null;
+  chapter_slug: string;
+  chapter_index: number;
+};
+
 // Search only in Hadith content based on locale preferences
-// Optimized for <300ms performance: caching + smaller result sets + efficient queries
 export async function searchHadithsCombined(
   query: string,
-  locale: string = "fr", // Default to French
-  limit = 50 // Reduced default limit for better performance
+  locale: string = "fr",
+  limit = 50
 ): Promise<SearchResult[]> {
-  if (!query.trim()) return [];
+  const normalizedQuery = query.trim();
+  if (!normalizedQuery) return [];
 
-  // Get cached results with locale support
-  const cachedResults = searchCache.get(query, locale, limit);
+  const cachedResults = searchCache.get(normalizedQuery, locale, limit);
   if (cachedResults) {
     return cachedResults;
   }
 
   try {
-    let sql: string;
+    let hadiths: HadithWithChapter[];
 
-    // Optimize search based on locale - select only necessary columns
-    // FR: search in French and Arabic only, get FR+AR content
-    // EN: search in English and Arabic only, get EN+AR content
-    // AR: search in Arabic only, get AR content only
+    // Keep the current substring-search behaviour, but use Prisma's tagged
+    // $queryRaw so the user input and limit are always sent as parameters.
+    // pg_trgm can accelerate the ILIKE '%query%' predicates through the GIN
+    // indexes created by the migration in prisma/migrations.
     if (locale === "ar") {
-      sql = `
-        SELECT 
-          h.id, h.numero, h.matn_ar,
-          '' as matn_fr, '' as matn_en,
-          c.id as chapter_id, c.name_ar as chapter_name_ar, c.name_fr as chapter_name_fr, c.name_en as chapter_name_en, 
-          c.slug as chapter_slug, c.index as chapter_index
+      hadiths = await prisma.$queryRaw<HadithWithChapter[]>`
+        SELECT
+          h.id,
+          h.numero,
+          h.matn_ar,
+          '' AS matn_fr,
+          '' AS matn_en,
+          c.id AS chapter_id,
+          c."name_ar" AS chapter_name_ar,
+          c."name_fr" AS chapter_name_fr,
+          c."name_en" AS chapter_name_en,
+          c.slug AS chapter_slug,
+          c."index" AS chapter_index
         FROM "Hadith" h
         JOIN "Chapter" c ON h."chapterId" = c.id
-        WHERE h.matn_ar ILIKE '%' || $1 || '%'
+        WHERE h.matn_ar ILIKE '%' || ${normalizedQuery} || '%'
         ORDER BY h.numero ASC
-        LIMIT $2
+        LIMIT ${limit}
       `;
     } else if (locale === "en") {
-      sql = `
-        SELECT 
-          h.id, h.numero, h.matn_ar, h.matn_en,
-          '' as matn_fr,
-          c.id as chapter_id, c.name_ar as chapter_name_ar, c.name_en as chapter_name_en, c.name_fr as chapter_name_fr,
-          c.slug as chapter_slug, c.index as chapter_index
+      hadiths = await prisma.$queryRaw<HadithWithChapter[]>`
+        SELECT
+          h.id,
+          h.numero,
+          h.matn_ar,
+          h.matn_en,
+          '' AS matn_fr,
+          c.id AS chapter_id,
+          c."name_ar" AS chapter_name_ar,
+          c."name_fr" AS chapter_name_fr,
+          c."name_en" AS chapter_name_en,
+          c.slug AS chapter_slug,
+          c."index" AS chapter_index
         FROM "Hadith" h
         JOIN "Chapter" c ON h."chapterId" = c.id
         WHERE (
-          h.matn_ar ILIKE '%' || $1 || '%'
-          OR h.matn_en ILIKE '%' || $1 || '%'
+          h.matn_ar ILIKE '%' || ${normalizedQuery} || '%'
+          OR h.matn_en ILIKE '%' || ${normalizedQuery} || '%'
         )
         ORDER BY h.numero ASC
-        LIMIT $2
+        LIMIT ${limit}
       `;
     } else {
-      // Default for FR locale - using ILIKE for case-insensitive substring search
-      sql = `
-        SELECT 
-          h.id, h.numero, h.matn_ar, h.matn_fr,
-          '' as matn_en,
-          c.id as chapter_id, c.name_ar as chapter_name_ar, c.name_fr as chapter_name_fr, c.name_en as chapter_name_en,
-          c.slug as chapter_slug, c.index as chapter_index
+      hadiths = await prisma.$queryRaw<HadithWithChapter[]>`
+        SELECT
+          h.id,
+          h.numero,
+          h.matn_ar,
+          h.matn_fr,
+          '' AS matn_en,
+          c.id AS chapter_id,
+          c."name_ar" AS chapter_name_ar,
+          c."name_fr" AS chapter_name_fr,
+          c."name_en" AS chapter_name_en,
+          c.slug AS chapter_slug,
+          c."index" AS chapter_index
         FROM "Hadith" h
         JOIN "Chapter" c ON h."chapterId" = c.id
         WHERE (
-          h.matn_ar ILIKE '%' || $1 || '%'
-          OR h.matn_fr ILIKE '%' || $1 || '%'
+          h.matn_ar ILIKE '%' || ${normalizedQuery} || '%'
+          OR h.matn_fr ILIKE '%' || ${normalizedQuery} || '%'
         )
         ORDER BY h.numero ASC
-        LIMIT $2
+        LIMIT ${limit}
       `;
     }
-
-    type HadithWithChapter = {
-      id: string;
-      numero: number;
-      matn_fr: string;
-      matn_ar: string;
-      matn_en: string;
-      chapter_id: string;
-      chapter_name_fr: string;
-      chapter_name_ar: string | null;
-      chapter_name_en: string | null;
-      chapter_slug: string;
-      chapter_index: number;
-    };
-    const hadiths = await prisma.$queryRawUnsafe<HadithWithChapter[]>(
-      sql,
-      query,
-      limit
-    );
 
     const results: SearchResult[] = hadiths.map((hadith) => ({
       id: hadith.id,
@@ -130,8 +147,7 @@ export async function searchHadithsCombined(
       },
     }));
 
-    // Cache the results for faster subsequent queries with locale-specific key
-    searchCache.set(query, locale, limit, results);
+    searchCache.set(normalizedQuery, locale, limit, results);
     return results;
   } catch (error) {
     console.error("Error in searchHadithsCombined:", error);
@@ -208,7 +224,6 @@ export async function searchHadithsBySahabas(
       return sahabaNames.every((sahaba) => hadithSahabaNames.includes(sahaba));
     });
 
-    // Transform to match HadithType
     return filteredHadiths.map((hadith) => ({
       id: hadith.id ?? "",
       numero: hadith.numero ?? 0,
@@ -318,7 +333,6 @@ export async function searchHadithsByTransmitters(
       );
     });
 
-    // Transform to match HadithType
     return filteredHadiths.map((hadith) => ({
       id: hadith.id ?? "",
       numero: hadith.numero ?? 0,
